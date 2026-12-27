@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import duckdb
 
@@ -64,18 +65,15 @@ def compile_refs(sql: str) -> str:
     return re.sub(r"\{\{\s*ref\('([^']+)'\)\s*\}\}", r"\1", sql)
 
 
-def main() -> None:
-    if DB_PATH.exists():
-        DB_PATH.unlink()
-    con = duckdb.connect(str(DB_PATH))
-
+def build_and_test(con: duckdb.DuckDBPyConnection) -> int:
+    """Load the seeds and run every model and test on a private database."""
     for seed in SEEDS:
         csv_path = SEED_DIR / f"{seed}.csv"
         if not csv_path.exists():
             raise FileNotFoundError(f"Missing {csv_path}. Run synthetic data generation first.")
         con.execute(
             f"create or replace table {seed} as "
-            f"select * from read_csv_auto('{csv_path.as_posix()}', header=true)"
+            "select * from read_csv_auto(?, header=true)", [str(csv_path)]
         )
 
     for model in MODEL_ORDER:
@@ -96,7 +94,18 @@ def main() -> None:
         detail = ", ".join(f"{name}={count}" for name, count in failures)
         raise AssertionError(f"DuckDB smoke tests failed: {detail}")
 
-    mart_count = con.execute("select count(*) from mart_executive_scorecard").fetchone()[0]
+    return con.execute("select count(*) from mart_executive_scorecard").fetchone()[0]
+
+
+def main() -> None:
+    # A failed build must never remove the last usable analytics database.
+    with TemporaryDirectory(dir=DB_PATH.parent) as stage:
+        candidate = Path(stage) / DB_PATH.name
+        with duckdb.connect(str(candidate)) as con:
+            mart_count = build_and_test(con)
+        if DB_PATH.with_name(DB_PATH.name + ".wal").exists():
+            raise RuntimeError("Existing database has a WAL. Close and checkpoint it first.")
+        candidate.replace(DB_PATH)
     print(f"Local DuckDB smoke build passed. mart_executive_scorecard rows={mart_count:,}.")
 
 

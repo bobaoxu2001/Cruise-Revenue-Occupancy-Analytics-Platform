@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import duckdb
 
@@ -26,21 +27,25 @@ MARTS = [
 def export_table(con: duckdb.DuckDBPyConnection, table: str, target_dir: Path) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{table}.csv"
-    con.execute(f"COPY (SELECT * FROM {table}) TO '{target.as_posix()}' (HEADER, DELIMITER ',')")
+    with TemporaryDirectory(dir=target_dir) as stage:
+        pending = Path(stage) / target.name
+        filename = pending.as_posix().replace("'", "''")
+        identifier = table.replace('"', '""')
+        con.execute(f"""COPY (SELECT * FROM "{identifier}") TO '{filename}' (HEADER, DELIMITER ',')""")
+        pending.replace(target)
 
 
 def main() -> None:
     if not DB_PATH.exists():
         raise FileNotFoundError(f"Missing {DB_PATH}. Run dbt build first.")
-    con = duckdb.connect(str(DB_PATH))
-    available = {row[0] for row in con.execute("show tables").fetchall()}
-    missing = [table for table in MARTS if table not in available]
-    if missing:
-        raise RuntimeError(f"Missing dbt mart tables: {missing}")
-    for table in MARTS:
-        export_table(con, table, PROCESSED)
-        export_table(con, table, TABLEAU)
-        export_table(con, table, POWERBI)
+    with duckdb.connect(str(DB_PATH), read_only=True) as con:
+        available = {row[0] for row in con.execute("show tables").fetchall()}
+        missing = [table for table in MARTS if table not in available]
+        if missing:
+            raise RuntimeError(f"Missing dbt mart tables: {missing}")
+        for table in MARTS:
+            for directory in (PROCESSED, TABLEAU, POWERBI):
+                export_table(con, table, directory)
     print(f"Exported {len(MARTS)} governed BI extracts to data/processed, Tableau, and Power BI folders.")
 
 
